@@ -1,4 +1,4 @@
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeout
 import time
 import os
 import re
@@ -35,21 +35,83 @@ class LiverpoolPortal:
         return email, password
 
     def run(self):
-        with sync_playwright() as p:
-            browser = p.chromium.launch(headless=False)
-            context = browser.new_context(accept_downloads=True)
-            page = context.new_page()
+        self._load_local_env()
+        # Reuse a real Chrome profile so SSO / cross-domain cookies from a prior manual login survive.
+        # Set PLAYWRIGHT_USER_DATA_DIR to e.g. C:\playwright-liverpool-profile (create empty folder first).
+        user_data_dir = (os.getenv("PLAYWRIGHT_USER_DATA_DIR") or "").strip()
+        channel = (os.getenv("PLAYWRIGHT_CHANNEL") or "").strip() or None
 
-            page.goto(self.url)
-            self.wait_until_site_ready(page)
-            self.login(page)
-            self.handle_2fa(page)
-            self.wait_until_home_ready(page)
-            self.open_comercial_sidebar(page)
-            print("Sidebar flow done. Keeping browser alive for 180 seconds...")
-            page.wait_for_timeout(180000)
+        # Fewer "automation" fingerprints — some IdPs show extra auth only for WebDriver browsers.
+        _chromium_hardening = {
+            "args": [
+                "--disable-blink-features=AutomationControlled",
+            ],
+            "ignore_default_args": ["--enable-automation"],
+        }
+
+        with sync_playwright() as p:
+            context = None
+            browser = None
+            try:
+                if user_data_dir:
+                    print(f"Using persistent browser profile: {user_data_dir}")
+                    pc_kwargs = {
+                        "headless": False,
+                        "accept_downloads": True,
+                        "locale": "es-MX",
+                        **_chromium_hardening,
+                    }
+                    if channel:
+                        pc_kwargs["channel"] = channel
+                    context = p.chromium.launch_persistent_context(user_data_dir, **pc_kwargs)
+                    page = context.pages[0] if context.pages else context.new_page()
+                else:
+                    launch_kwargs = {"headless": False, **_chromium_hardening}
+                    if channel:
+                        launch_kwargs["channel"] = channel
+                    browser = p.chromium.launch(**launch_kwargs)
+                    context = browser.new_context(accept_downloads=True, locale="es-MX")
+                    page = context.new_page()
+
+                try:
+                    context.add_init_script(
+                        "try { Object.defineProperty(navigator, 'webdriver', { get: () => undefined }); } catch (e) {}"
+                    )
+                except Exception:
+                    pass
+
+                page.goto(self.url)
+                self.wait_until_site_ready(page)
+                if self._has_active_session(page):
+                    print("Session already active — skipping login and 2FA.")
+                else:
+                    self.login(page)
+                    self.handle_2fa(page)
+                self.wait_until_home_ready(page)
+                sidebar_opened = self.open_comercial_sidebar(page)
+                if not sidebar_opened:
+                    print("Comercial click did not open sidebar, retrying once...")
+                    page.wait_for_timeout(2000)
+                    sidebar_opened = self.open_comercial_sidebar(page)
+                if not sidebar_opened:
+                    raise TimeoutError("Comercial module did not open; sidebar not available")
+                report_opened = self.open_daily_sales_report(page, context)
+                if not report_opened:
+                    print("Report flow not completed automatically. Keeping browser open for manual navigation.")
+                else:
+                    print("Report flow done successfully.")
+                print("Keeping browser alive for 180 seconds...")
+                try:
+                    page.wait_for_timeout(180000)
+                except Exception as e:
+                    print(f"Browser closed while waiting: {e}")
+            finally:
+                if context:
+                    context.close()
+                if browser:
+                    browser.close()
             # self.download_report(page)
-    def wait_until_site_ready(self, page, max_retries=10):
+    def wait_until_site_ready(self, page, max_retries=25):
         for i in range(max_retries):
             print(f"Checking site status... ({i + 1}/{max_retries})")
             if page.is_closed():
@@ -141,6 +203,26 @@ class LiverpoolPortal:
                 if self._is_login_page(page):
                     print("Site is ready (login page detected)")
                     return
+                # Persistent profile: often already past login — do not wait for a login form forever.
+                if self._has_active_session(page):
+                    print("Site is ready (existing session / portal shell detected)")
+                    return
+                # Persistent session: page may still be painting; not login, not maintenance.
+                try:
+                    u = page.url.lower()
+                    if (
+                        i >= 4
+                        and "login-entradaunica" not in u
+                        and "entrada-unica" in u
+                        and "/merchandise" in u
+                        and not self._is_login_page(page)
+                    ):
+                        print(
+                            "No maintenance and no login form on merchandise URL — treating as logged-in load."
+                        )
+                        return
+                except Exception:
+                    pass
                 print("Not maintenance yet login page still loading. Waiting...")
                 try:
                     page.wait_for_timeout(2000)
@@ -211,6 +293,32 @@ class LiverpoolPortal:
                 continue
         return False
 
+    def _has_active_session(self, page):
+        """True when cookies/session already opened the portal (no email/password form)."""
+        if self._is_login_page(page):
+            return False
+        try:
+            u = page.url.lower()
+        except Exception:
+            return False
+        if "login-entradaunica" in u or "/u/login" in u:
+            return False
+        if "/merchandise/app" in u or "/home" in u:
+            return True
+        try:
+            if page.get_by_text("Comercial", exact=True).count() > 0:
+                return True
+            if page.locator("text=/Buenas\\s+/i").count() > 0:
+                return True
+            if page.get_by_text(re.compile(r"Reportes\s+comerciales", re.I)).count() > 0:
+                return True
+            if page.get_by_text("Inicio", exact=True).count() > 0 and page.locator(
+                "a[href='/merchandise-reports/app/sells-and-inventories']"
+            ).count() > 0:
+                return True
+        except Exception:
+            pass
+        return False
 
     def login(self, page):
         login_ctx = None
@@ -302,7 +410,7 @@ class LiverpoolPortal:
                     return
 
                 url = page.url.lower()
-                if "home" in url:
+                if "home" in url or "/merchandise/app" in url:
                     print("2FA submitted successfully. Home detected.")
                     return
 
@@ -323,9 +431,22 @@ class LiverpoolPortal:
             try:
                 if page.is_closed():
                     raise RuntimeError("Page was closed before home page became ready")
-                # Home greeting card appears after successful auth.
-                if "home" in page.url.lower() and page.locator("text=Buenas Noches").count() > 0:
+                url = page.url.lower()
+                # After 2FA, app may land on /home or /merchandise/app (Comercial shell).
+                on_home_shell = "home" in url or "/merchandise/app" in url
+                greeting = page.locator(
+                    "text=/Buenas\\s+(Noches|Tardes|Días)/i"
+                )
+                if on_home_shell and (greeting.count() > 0 or page.get_by_text("Entrada", exact=False).count() > 0):
                     print("Home page detected.")
+                    return
+                # Already inside Comercial app with sidebar / tiles (persistent session).
+                if self._has_active_session(page) and (
+                    "/merchandise/app" in url
+                    or "/home" in url
+                    or page.get_by_text("Comercial", exact=True).count() > 0
+                ):
+                    print("Portal shell ready (session already on app/home).")
                     return
             except:
                 pass
@@ -459,7 +580,7 @@ class LiverpoolPortal:
 
         if not clicked:
             print("Could not find/click Comercial card. Keeping browser open for manual action.")
-            return
+            return False
 
         print("Waiting for sidebar to appear...")
         sidebar_candidates = [
@@ -477,12 +598,322 @@ class LiverpoolPortal:
                 for locator in sidebar_candidates:
                     if locator.count() > 0 and locator.first.is_visible():
                         print("Sidebar opened successfully")
-                        return
+                        return True
             except:
                 pass
             page.wait_for_timeout(1000)
 
         print("Comercial was clicked, but sidebar was not detected. Keeping browser open.")
+        return False
+
+    def _sidebar_container(self, page, timeout_ms=20000):
+        """Narrow to the real app sidebar (contains menu labels), not any random nav."""
+        deadline = time.time() + timeout_ms / 1000.0
+        while time.time() < deadline:
+            for base in [
+                "aside",
+                "nav",
+                "[class*='sidebar']",
+                "[class*='Sidebar']",
+            ]:
+                try:
+                    cand = page.locator(base).filter(
+                        has=page.get_by_text(re.compile(r"Reportes\s+comerciales", re.IGNORECASE))
+                    )
+                    if cand.count() > 0 and cand.first.is_visible():
+                        return cand.first
+                except Exception:
+                    continue
+            page.wait_for_timeout(400)
+        return page.locator("aside, nav, div[class*='sidebar']").first
+
+    def _click_sidebar_label(self, sidebar, label: str, exact: bool = True) -> bool:
+        """Click a sidebar row by visible text; try role, locator chain, then DOM."""
+        candidates = []
+        if exact:
+            candidates.append(sidebar.get_by_text(label, exact=True))
+        else:
+            candidates.append(sidebar.get_by_text(re.compile(re.escape(label), re.IGNORECASE)))
+        candidates.extend(
+            [
+                sidebar.get_by_role("button", name=re.compile(re.escape(label), re.IGNORECASE)),
+                sidebar.get_by_role("link", name=re.compile(re.escape(label), re.IGNORECASE)),
+                sidebar.get_by_role("menuitem", name=re.compile(re.escape(label), re.IGNORECASE)),
+                sidebar.locator(f"a:has-text('{label}')"),
+                sidebar.locator(f"li:has-text('{label}')"),
+                sidebar.locator(f"div:has-text('{label}')"),
+            ]
+        )
+        for loc in candidates:
+            try:
+                if loc.count() > 0:
+                    el = loc.first
+                    el.wait_for(state="visible", timeout=8000)
+                    el.scroll_into_view_if_needed()
+                    el.click(timeout=8000, force=True)
+                    return True
+            except Exception:
+                continue
+        try:
+            ok = sidebar.evaluate(
+                """(root, args) => {
+                  const label = args.label;
+                  const exact = args.exact;
+                  const norm = (s) => (s || '').replace(/\\s+/g, ' ').trim();
+                  const match = (t) => {
+                    if (!t) return false;
+                    const n = norm(t);
+                    const L = label.trim();
+                    if (exact) return n === L;
+                    const nl = n.toLowerCase();
+                    const ll = L.toLowerCase();
+                    return nl === ll || nl.includes(ll);
+                  };
+                  const nodes = Array.from(root.querySelectorAll('a, button, li, div, span'));
+                  const hit = nodes.find((el) => match(el.textContent));
+                  if (!hit) return false;
+                  let row = hit.closest('li, a, button, [role="button"], [role="menuitem"]') || hit;
+                  row.scrollIntoView({ block: 'center', inline: 'center' });
+                  row.click();
+                  return true;
+                }""",
+                {"label": label, "exact": exact},
+            )
+            return bool(ok)
+        except Exception:
+            return False
+
+    def _open_ventas_diarias_target(self, page, context):
+        """Click Ventas Diarias; many report UIs open a new window — SSO cookies apply there."""
+        diarias_candidates = [
+            page.get_by_text("Ventas Diarias", exact=True),
+            page.locator("a:has-text('Ventas Diarias')"),
+            page.locator("[role='button']:has-text('Ventas Diarias')"),
+            page.locator("div:has-text('Ventas Diarias')"),
+            page.get_by_role("link", name=re.compile(r"Ventas\s+Diarias", re.I)),
+            page.get_by_role("button", name=re.compile(r"Ventas\s+Diarias", re.I)),
+            page.locator("text=/Ventas\\s+Diarias/i"),
+        ]
+        target = None
+        for locator in diarias_candidates:
+            try:
+                if locator.count() > 0:
+                    target = locator.first
+                    break
+            except Exception:
+                continue
+        if target is None:
+            return page, False
+
+        # Prefer popup: cross-domain report often uses window.open / target=_blank.
+        # If expect_popup times out, the click usually already ran (same-tab navigation).
+        try:
+            with page.expect_popup(timeout=25000) as popup_info:
+                target.scroll_into_view_if_needed()
+                target.click(timeout=10000, force=True)
+            report_page = popup_info.value
+            report_page.wait_for_load_state("domcontentloaded", timeout=90000)
+            print(f"Ventas Diarias opened new tab/window: {report_page.url[:100]}...")
+            return report_page, True
+        except PlaywrightTimeout:
+            print("No popup event within 25s (click likely already ran — same tab or slow window).")
+        except Exception as e:
+            print(f"Ventas Diarias click/popup error: {e}")
+            try:
+                ok = page.evaluate(
+                    """() => {
+                  const norm = (s) => (s || '').replace(/\\s+/g, ' ').trim();
+                  const want = 'ventas diarias';
+                  const cards = Array.from(document.querySelectorAll('a, button, div, [role="button"]'));
+                  const hit = cards.find((el) => norm(el.textContent).toLowerCase() === want);
+                  if (!hit) return false;
+                  hit.scrollIntoView({ block: 'center', inline: 'center' });
+                  hit.click();
+                  return true;
+                }"""
+                )
+                if not ok:
+                    return page, False
+            except Exception:
+                return page, False
+
+        try:
+            page.wait_for_load_state("domcontentloaded", timeout=90000)
+        except Exception:
+            pass
+
+        if context and len(context.pages) > 1:
+            try:
+                report_page = context.pages[-1]
+                if report_page != page:
+                    report_page.wait_for_load_state("domcontentloaded", timeout=60000)
+                    print(f"Using newest browser tab: {report_page.url[:100]}...")
+                    return report_page, True
+            except Exception:
+                pass
+
+        return page, True
+
+    def open_daily_sales_report(self, page, context=None):
+        print("Opening report path: Reportes comerciales -> Ventas e inventarios -> Ventas Diarias")
+
+        sells_href = "/merchandise-reports/app/sells-and-inventories"
+        # Use page-wide locators: sidebar may not be inside the element returned by _sidebar_container.
+        reportes_link = page.locator(f"a[href='{sells_href}']").filter(
+            has_text=re.compile(r"Reportes\s+comerciales", re.I)
+        )
+        ventas_link = page.locator(f"a[href='{sells_href}']").filter(
+            has_text=re.compile(r"Ventas\s+e\s+inventarios", re.I)
+        )
+
+        # Sidebar links often mount after layout; wait until the parent row anchor exists.
+        links_ready = False
+        for _ in range(80):
+            try:
+                if reportes_link.count() > 0 and reportes_link.first.is_visible():
+                    links_ready = True
+                    break
+            except Exception:
+                pass
+            page.wait_for_timeout(400)
+        if not links_ready:
+            print("Sidebar report links were not ready in time (Reportes comerciales row)")
+            return False
+
+        # Step 1: parent row — "Reportes comerciales" (same href as child; expands / navigates)
+        reportes_clicked = False
+        try:
+            reportes_link.first.scroll_into_view_if_needed()
+            reportes_link.first.click(timeout=10000, force=True)
+            reportes_clicked = True
+        except Exception:
+            pass
+        if not reportes_clicked:
+            try:
+                ok = page.evaluate(
+                    """() => {
+                      const href = '/merchandise-reports/app/sells-and-inventories';
+                      const links = Array.from(document.querySelectorAll(`a[href="${href}"]`));
+                      const row = links.find((a) => /Reportes\\s+comerciales/i.test(a.innerText || ''));
+                      if (!row) return false;
+                      row.scrollIntoView({ block: 'center', inline: 'center' });
+                      row.click();
+                      return true;
+                    }"""
+                )
+                reportes_clicked = bool(ok)
+            except Exception:
+                pass
+        if not reportes_clicked:
+            print("Could not click Reportes comerciales")
+            return False
+        print("Clicked Reportes comerciales")
+        page.wait_for_timeout(500)
+        try:
+            page.wait_for_load_state("domcontentloaded", timeout=15000)
+        except Exception:
+            pass
+        page.wait_for_timeout(1500)
+
+        # Step 2: nested row — "Ventas e inventarios" (second <a> with same href in your HTML)
+        inventarios_ok = False
+        for attempt in range(10):
+            try:
+                if ventas_link.count() > 0:
+                    ventas_link.first.scroll_into_view_if_needed()
+                    ventas_link.first.wait_for(state="visible", timeout=8000)
+                    ventas_link.first.click(timeout=10000, force=True)
+                    inventarios_ok = True
+                    print("Clicked Ventas e inventarios")
+                    break
+            except Exception:
+                pass
+            if inventarios_ok:
+                break
+            try:
+                ok = page.evaluate(
+                    """() => {
+                      const href = '/merchandise-reports/app/sells-and-inventories';
+                      const links = Array.from(document.querySelectorAll(`a[href="${href}"]`));
+                      const row = links.find((a) => /Ventas\\s+e\\s+inventarios/i.test(a.innerText || ''));
+                      if (!row) return false;
+                      row.scrollIntoView({ block: 'center', inline: 'center' });
+                      row.click();
+                      return true;
+                    }"""
+                )
+                if ok:
+                    inventarios_ok = True
+                    print("Clicked Ventas e inventarios (DOM)")
+                    break
+            except Exception:
+                pass
+            try:
+                reportes_link.first.click(timeout=5000, force=True)
+            except Exception:
+                pass
+            page.wait_for_timeout(700)
+        if not inventarios_ok:
+            sidebar_root = self._sidebar_container(page)
+            if self._click_sidebar_label(sidebar_root, "Ventas e inventarios", exact=False):
+                inventarios_ok = True
+                print("Clicked Ventas e inventarios (label fallback)")
+        if not inventarios_ok:
+            print("Could not click Ventas e inventarios")
+            return False
+
+        # Wait for report hub (main area often shows "Ventas e Inventarios")
+        start = time.time()
+        while (time.time() - start) * 1000 < 35000:
+            try:
+                if page.get_by_text(re.compile(r"Ventas\s+e\s+inventarios", re.I)).count() > 0:
+                    break
+                if "sells-and-inventories" in page.url.lower():
+                    break
+            except Exception:
+                pass
+            page.wait_for_timeout(400)
+
+        # Step 3: "Ventas Diarias" — may open a new tab on another domain (SAP-style variable screen).
+        report_page, diarias_ok = self._open_ventas_diarias_target(page, context)
+        if not diarias_ok:
+            print("Could not click Ventas Diarias")
+            return False
+        print("Clicked Ventas Diarias")
+
+        # Final verification (variable entry screen or report shell)
+        start = time.time()
+        while (time.time() - start) * 1000 < 45000:
+            try:
+                if report_page.is_closed():
+                    report_page = page
+                url = report_page.url.lower()
+                if "sells-and-inventories" in url:
+                    print(f"Reached report area: {report_page.url}")
+                    return True
+                if "ventas" in url and "diarias" in url:
+                    print(f"Reached daily sales URL: {report_page.url}")
+                    return True
+                if report_page.get_by_text(re.compile(r"Ventas\s+Diarias", re.I)).count() > 0:
+                    print("Reached Ventas Diarias context (heading visible).")
+                    return True
+                if report_page.get_by_text(re.compile(r"Entrada\s+de\s+variables", re.I)).count() > 0:
+                    print("Reached variable entry screen (Entrada de variables).")
+                    return True
+                if report_page.get_by_text("Variables generales", exact=False).count() > 0:
+                    print("Reached Variables generales form.")
+                    return True
+            except Exception:
+                pass
+            page.wait_for_timeout(500)
+
+        print("Did not confirm Ventas Diarias / variable screen after navigation")
+        print(
+            "If you only see an auth modal: use a persistent Chrome profile — set "
+            "PLAYWRIGHT_USER_DATA_DIR in .env to a folder, run once, log in to Liverpool AND the "
+            "report domain manually, then rerun the bot so SSO cookies are reused."
+        )
+        return False
 
     def download_report(self, page):
         page.wait_for_load_state("networkidle")
