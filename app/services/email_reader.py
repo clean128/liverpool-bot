@@ -4,8 +4,16 @@ import re
 import os
 
 def get_latest_code():
-    server = IMAPClient(os.getenv("IMAP_SERVER"))
-    server.login(os.getenv("EMAIL_USER"), os.getenv("EMAIL_PASS"))
+    imap_server = os.getenv("IMAP_SERVER")
+    email_user = os.getenv("EMAIL_USER")
+    # Support both variable names.
+    email_pass = os.getenv("EMAIL_PASS") or os.getenv("EMAIL_PASSWORD")
+
+    if not imap_server or not email_user or not email_pass:
+        raise ValueError("Missing IMAP_SERVER / EMAIL_USER / EMAIL_PASS(or EMAIL_PASSWORD) in environment")
+
+    server = IMAPClient(imap_server)
+    server.login(email_user, email_pass)
     server.select_folder('INBOX')
 
     messages = server.search(['UNSEEN'])
