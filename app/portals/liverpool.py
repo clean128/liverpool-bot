@@ -2,6 +2,7 @@ from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeo
 import time
 import os
 import re
+from urllib.parse import urlparse
 
 class LiverpoolPortal:
 
@@ -36,6 +37,7 @@ class LiverpoolPortal:
 
     def run(self):
         self._load_local_env()
+        cdp_url = (os.getenv("PLAYWRIGHT_CDP_URL") or "").strip()
         # Reuse a real Chrome profile so SSO / cross-domain cookies from a prior manual login survive.
         # Set PLAYWRIGHT_USER_DATA_DIR to e.g. C:\playwright-liverpool-profile (create empty folder first).
         user_data_dir = (os.getenv("PLAYWRIGHT_USER_DATA_DIR") or "").strip()
@@ -52,8 +54,18 @@ class LiverpoolPortal:
         with sync_playwright() as p:
             context = None
             browser = None
+            context_owned_by_bot = True
             try:
-                if user_data_dir:
+                if cdp_url:
+                    print(f"Connecting to existing Chrome over CDP: {cdp_url}")
+                    browser = p.chromium.connect_over_cdp(cdp_url, timeout=30000)
+                    if browser.contexts:
+                        context = browser.contexts[0]
+                        context_owned_by_bot = False
+                    else:
+                        context = browser.new_context(accept_downloads=True, locale="es-MX")
+                    page = context.new_page()
+                elif user_data_dir:
                     print(f"Using persistent browser profile: {user_data_dir}")
                     pc_kwargs = {
                         "headless": False,
@@ -106,7 +118,7 @@ class LiverpoolPortal:
                 except Exception as e:
                     print(f"Browser closed while waiting: {e}")
             finally:
-                if context:
+                if context and context_owned_by_bot:
                     context.close()
                 if browser:
                     browser.close()
@@ -319,6 +331,91 @@ class LiverpoolPortal:
         except Exception:
             pass
         return False
+
+    def _report_cookie_scope(self, url_hint=None):
+        configured_url = (os.getenv("REPORT_COOKIE_URL") or "").strip()
+        configured_domain = (os.getenv("REPORT_COOKIE_DOMAIN") or "").strip()
+        raw_url = configured_url or (url_hint or "").strip()
+
+        if raw_url and not raw_url.lower().startswith(("http://", "https://")):
+            raw_url = "https://" + raw_url.lstrip(".")
+
+        if raw_url:
+            parsed = urlparse(raw_url)
+            if parsed.scheme and parsed.netloc:
+                return {"url": f"{parsed.scheme}://{parsed.netloc}/"}, parsed.netloc
+
+        if configured_domain:
+            domain = configured_domain
+            if domain.lower().startswith(("http://", "https://")):
+                domain = urlparse(domain).netloc
+            return {"domain": domain, "path": "/"}, domain.lstrip(".")
+
+        return None, None
+
+    def _add_report_session_cookies(self, context, url_hint=None):
+        """Inject manually captured report-domain session cookies when configured."""
+        if not context:
+            return False
+
+        values = {
+            "JSESSIONID": (os.getenv("REPORT_JSESSIONID") or os.getenv("JSESSIONID") or "").strip(),
+            "JSESSIONMARKID": (
+                os.getenv("REPORT_JSESSIONMARKID") or os.getenv("JSESSIONMARKID") or ""
+            ).strip(),
+        }
+        values = {name: value for name, value in values.items() if value}
+        if not values:
+            return False
+
+        scope, host = self._report_cookie_scope(url_hint)
+        if not scope:
+            print(
+                "Report cookies are configured, but REPORT_COOKIE_URL or REPORT_COOKIE_DOMAIN is missing."
+            )
+            return False
+
+        same_site_raw = (os.getenv("REPORT_COOKIE_SAMESITE") or "").strip().lower()
+        same_site = {"lax": "Lax", "strict": "Strict", "none": "None"}.get(same_site_raw)
+        http_only = (os.getenv("REPORT_COOKIE_HTTPONLY") or "").strip().lower() in ("1", "true", "yes")
+        cookies = []
+        for name, value in values.items():
+            cookie = {
+                "name": name,
+                "value": value,
+                **scope,
+                "secure": True,
+            }
+            if http_only:
+                cookie["httpOnly"] = True
+            if same_site:
+                cookie["sameSite"] = same_site
+            cookies.append(cookie)
+
+        try:
+            context.add_cookies(cookies)
+            print(f"Injected report cookies for {host}: {', '.join(values.keys())}")
+            return True
+        except Exception as e:
+            print(f"Failed to inject report cookies: {e}")
+            return False
+
+    def _report_url_hint_from_target(self, target):
+        try:
+            href = target.evaluate(
+                """(el) => {
+                  const link = el.closest('a[href]');
+                  return link?.href || el.href || el.dataset?.url || el.dataset?.href || '';
+                }"""
+            )
+            if href:
+                return href
+        except Exception:
+            pass
+        try:
+            return target.get_attribute("href", timeout=2000)
+        except Exception:
+            return None
 
     def login(self, page):
         login_ctx = None
@@ -705,14 +802,20 @@ class LiverpoolPortal:
         if target is None:
             return page, False
 
-        # Prefer popup: cross-domain report often uses window.open / target=_blank.
-        # If expect_popup times out, the click usually already ran (same-tab navigation).
+        report_url_hint = self._report_url_hint_from_target(target)
+        cookies_injected_before_click = self._add_report_session_cookies(context, report_url_hint)
+
+        # Prefer popup/context page events: cross-domain report often uses
+        # window.open / target=_blank and needs the same browser context cookies.
         try:
-            with page.expect_popup(timeout=25000) as popup_info:
+            popup_waiter = context.expect_page if context else page.expect_popup
+            with popup_waiter(timeout=25000) as popup_info:
                 target.scroll_into_view_if_needed()
                 target.click(timeout=10000, force=True)
             report_page = popup_info.value
             report_page.wait_for_load_state("domcontentloaded", timeout=90000)
+            if not cookies_injected_before_click and self._add_report_session_cookies(context, report_page.url):
+                report_page.reload(wait_until="domcontentloaded", timeout=90000)
             print(f"Ventas Diarias opened new tab/window: {report_page.url[:100]}...")
             return report_page, True
         except PlaywrightTimeout:
@@ -747,6 +850,8 @@ class LiverpoolPortal:
                 report_page = context.pages[-1]
                 if report_page != page:
                     report_page.wait_for_load_state("domcontentloaded", timeout=60000)
+                    if not cookies_injected_before_click and self._add_report_session_cookies(context, report_page.url):
+                        report_page.reload(wait_until="domcontentloaded", timeout=90000)
                     print(f"Using newest browser tab: {report_page.url[:100]}...")
                     return report_page, True
             except Exception:
